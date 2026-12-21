@@ -53,7 +53,7 @@ fn persist(s: &Snapshot) -> Result<(), String> {
     f.write_all(
         &serde_json::to_vec(&Saved {
             enabled: s.enabled,
-            networks: s.networks.clone(),
+            networks: s.history.as_ref().clone(),
         })
         .unwrap(),
     )
@@ -108,8 +108,10 @@ fn snapshot(s: &Shared) -> Snapshot {
     s.lock().unwrap().clone()
 }
 fn refresh(s: &Shared, iface: &str) -> Result<(), String> {
-    let old = s.lock().unwrap().networks.clone();
-    let (nets, current) = network::scan(iface, &old)?;
+    let old = s.lock().unwrap().history.clone();
+    let (nets, current) = network::scan(iface, &old).inspect_err(|_| {
+        s.lock().unwrap().networks.clear();
+    })?;
     let mut v = s.lock().unwrap();
     v.networks = nets;
     v.current = current;
@@ -120,6 +122,12 @@ fn record(s: &Shared, uuid: &str, m: Measurement) {
     let mut v = s.lock().unwrap();
     if let Some(n) = v.networks.iter_mut().find(|n| n.uuid == uuid) {
         n.measurement = Some(m);
+        let measured = n.clone();
+        let history = Arc::make_mut(&mut v.history);
+        history.retain(|item| item.uuid != uuid);
+        history.push(measured);
+        history.sort_by_key(|item| std::cmp::Reverse(item.measurement.as_ref().map(|m| m.at)));
+        history.truncate(256);
     }
     let _ = persist(&v);
 }
@@ -161,7 +169,7 @@ fn test_all(s: &Shared, iface: &str) {
     restore(s, iface, &original);
 }
 fn switch(s: &Shared, iface: &str, uuid: &str) -> bool {
-    if !enabled(s) {
+    if !enabled(s) || !s.lock().unwrap().networks.iter().any(|n| n.uuid == uuid) {
         return false;
     }
     let original = network::current(iface).unwrap_or_default();
@@ -216,7 +224,15 @@ pub fn serve() -> Result<(), String> {
     let mut initial = Snapshot::default();
     if let Some(saved) = saved {
         initial.enabled = saved.enabled;
-        initial.networks = saved.networks;
+        // Old settings stored the visible inventory. Do not expose any of it
+        // until NetworkManager confirms that the profiles are available.
+        initial.history = Arc::new(
+            saved
+                .networks
+                .into_iter()
+                .filter(|n| n.measurement.is_some())
+                .collect(),
+        );
     }
     let shared = Arc::new(Mutex::new(initial));
     let service = shared.clone();
@@ -289,7 +305,7 @@ pub fn serve() -> Result<(), String> {
     let mut last_switch = last_scan - Duration::from_secs(120);
     let mut failures = 0;
     let mut stable = 0u32;
-    let mut last_network = String::new();
+    let mut last_network = None;
     let mut baseline: Option<(String, u64, u64, Instant)> = None;
     let mut streak = String::new();
     let mut wins = 0;
@@ -313,6 +329,14 @@ pub fn serve() -> Result<(), String> {
         {
             Ok(i) => i,
             Err(e) => {
+                last_network = None;
+                let mut view = shared.lock().unwrap();
+                view.interface.clear();
+                view.current.clear();
+                view.networks.clear();
+                view.download_rate = 0.;
+                view.upload_rate = 0.;
+                drop(view);
                 note(&shared, "unavailable", &e);
                 thread::sleep(Duration::from_secs(3));
                 continue;
@@ -337,7 +361,11 @@ pub fn serve() -> Result<(), String> {
         if last_scan.elapsed() >= Duration::from_secs(30) {
             match refresh(&shared, &iface) {
                 Ok(()) => scanned = true,
-                Err(e) => note(&shared, "error", &e),
+                Err(e) => {
+                    // Never switch from a stale inventory after a failed scan.
+                    last_network = None;
+                    note(&shared, "error", &e);
+                }
             }
             last_scan = Instant::now();
         }
@@ -381,12 +409,13 @@ pub fn serve() -> Result<(), String> {
                     n.active = n.uuid == actual;
                 }
             }
-            if actual != last_network {
+            let network_key = (iface.clone(), actual.clone());
+            if last_network.as_ref() != Some(&network_key) {
                 failures = 0;
                 stable = 0;
                 wins = 0;
                 streak.clear();
-                last_network = actual.clone();
+                last_network = Some(network_key);
             }
             let latency = if actual.is_empty() {
                 None

@@ -42,7 +42,11 @@ pub struct Snapshot {
     pub current: String,
     pub phase: String,
     pub message: String,
+    // Only this scan's inventory is exposed over IPC. Historical profiles
+    // supply measurements by UUID, never connection candidates.
     pub networks: Vec<Network>,
+    #[serde(skip)]
+    pub history: std::sync::Arc<Vec<Network>>,
     pub download_rate: f64,
     pub upload_rate: f64,
     pub events: Vec<Event>,
@@ -57,6 +61,7 @@ impl Default for Snapshot {
             phase: "starting".into(),
             message: "Looking for Wi-Fi".into(),
             networks: vec![],
+            history: Default::default(),
             download_rate: 0.,
             upload_rate: 0.,
             events: vec![],

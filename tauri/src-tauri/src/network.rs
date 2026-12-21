@@ -59,7 +59,7 @@ pub fn interface() -> Result<String, String> {
         .lines()
         .filter_map(|l| {
             let f = fields(l);
-            if f.len() == 2 && f[1] == "wifi" {
+            if f.len() == 2 && !f[0].is_empty() && f[1] == "wifi" {
                 Some(f[0].clone())
             } else {
                 None
@@ -72,6 +72,42 @@ pub fn current(iface: &str) -> Result<String, String> {
     let s = nm(&["-g", "GENERAL.CON-UUID", "device", "show", iface])?;
     Ok(if s == "--" { String::new() } else { s })
 }
+// Ask for public settings over one bus connection. Never call GetSecrets.
+// A missing bus or an unfamiliar SSID representation falls back to nmcli.
+fn profile_names(bus: &dbus::blocking::Connection, uuid: &str) -> Option<(String, String)> {
+    use dbus::arg::PropMap;
+    use std::time::Duration;
+    const NM: &str = "org.freedesktop.NetworkManager";
+    const WAIT: Duration = Duration::from_millis(500);
+    let (path,): (dbus::Path<'static>,) = bus
+        .with_proxy(NM, "/org/freedesktop/NetworkManager/Settings", WAIT)
+        .method_call(
+            "org.freedesktop.NetworkManager.Settings",
+            "GetConnectionByUuid",
+            (uuid,),
+        )
+        .ok()?;
+    let (settings,): (HashMap<String, PropMap>,) = bus
+        .with_proxy(NM, path, WAIT)
+        .method_call(
+            "org.freedesktop.NetworkManager.Settings.Connection",
+            "GetSettings",
+            (),
+        )
+        .ok()?;
+    let connection = settings.get("connection")?;
+    if connection.get("uuid")?.0.as_str()? != uuid {
+        return None;
+    }
+    let name = connection.get("id")?.0.as_str()?.to_owned();
+    let raw = &settings.get("802-11-wireless")?.get("ssid")?.0;
+    let bytes: Option<Vec<u8>> = raw
+        .as_iter()?
+        .map(|v| u8::try_from(v.as_u64()?).ok())
+        .collect();
+    Some((name, String::from_utf8(bytes?).ok()?))
+}
+
 pub fn scan(iface: &str, old: &[Network]) -> Result<(Vec<Network>, String), String> {
     // Only profiles with saved credentials are eligible; never request or export passwords.
     let profiles = nm(&["-t", "-f", "UUID,TYPE", "connection", "show"])?;
@@ -119,25 +155,33 @@ pub fn scan(iface: &str, old: &[Network]) -> Result<(Vec<Network>, String), Stri
         }
     }
     let mut list = vec![];
+    let mut bus = dbus::blocking::Connection::new_system().ok();
     for line in profiles.lines() {
         let f = fields(line);
         if f.len() != 2 || f[1] != "802-11-wireless" {
             continue;
         }
-        let details = nm(&[
-            "-g",
-            "connection.id,802-11-wireless.ssid",
-            "connection",
-            "show",
-            "uuid",
-            &f[0],
-        ])?;
-        let mut values = details.lines();
-        let name = values.next().unwrap_or("").to_string();
-        let ssid = values.collect::<Vec<_>>().join("\n");
-        // -g also escapes colons/backslashes; decode each returned value.
-        let name = fields(&name).join(":");
-        let ssid = fields(&ssid).join(":");
+        let (name, ssid) = if let Some(names) = bus.as_ref().and_then(|b| profile_names(b, &f[0])) {
+            names
+        } else {
+            // Do not pay a D-Bus timeout for every saved profile.
+            bus = None;
+            let details = nm(&[
+                "-g",
+                "connection.id,802-11-wireless.ssid",
+                "connection",
+                "show",
+                "uuid",
+                &f[0],
+            ])?;
+            let mut values = details.lines();
+            let name = values.next().unwrap_or("").to_string();
+            let ssid = values.collect::<Vec<_>>().join("\n");
+            // -g also escapes colons/backslashes; decode each returned value.
+            let name = fields(&name).join(":");
+            let ssid = fields(&ssid).join(":");
+            (name, ssid)
+        };
         if let Some((signal, band)) = access.get(&ssid) {
             list.push(Network {
                 uuid: f[0].clone(),

@@ -14,9 +14,10 @@ active=p.joinpath('active').read_text().strip()
 with p.joinpath('calls').open('a') as f:f.write(tool+' '+repr(a)+'\n')
 ids={'a':'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','b':'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb','c':'cccccccc-cccc-cccc-cccc-cccccccccccc','o':'dddddddd-dddd-dddd-dddd-dddddddddddd'}
 if tool=='nmcli':
- if a==['-t','-f','DEVICE,TYPE','device','status']: print('wlan-test:wifi')
+ if a==['-t','-f','DEVICE,TYPE','device','status']: print((p/'iface').read_text()+':wifi' if (p/'iface').exists() else 'wlan-test:wifi')
  elif a[:2]==['-g','GENERAL.CON-UUID']: print(ids.get(active,'--'))
  elif a==['-t','-f','UUID,TYPE','connection','show']:
+  if (p/'broken').exists():sys.exit(1)
   print('\n'.join(v+':802-11-wireless' for v in ids.values()))
  elif 'wifi' in a and 'list' in a: print('Network A:50:2412 MHz:WPA2\nNetwork B:80:5180 MHz:WPA2\nNetwork C:70:2412 MHz:WPA2\nOpen:90:2412 MHz:--')
  elif a[:2]==['-g','connection.id,802-11-wireless.ssid']:
@@ -26,7 +27,7 @@ if tool=='nmcli':
  elif 'disconnect' in a:p.joinpath('active').write_text('');print('disconnected')
  else:sys.exit(2)
 else:
- assert a[a.index('--interface')+1]=='wlan-test'
+ assert a[a.index('--interface')+1]in ('wlan-test','wlan-next')
  failures=p.joinpath('fail').read_text()
  if active in failures: print('503 0');sys.exit(0)
  if 'generate_204' in a[-1]:print('204 0.02')
@@ -41,6 +42,7 @@ class Integration(unittest.TestCase):
    f=self.bin/name;f.write_text(FAKE);f.chmod(0o755)
   for name,value in [('active','a'),('fail',''),('calls','')]: (self.root/name).write_text(value)
   self.env={**os.environ,'XDG_CONFIG_HOME':str(self.config),'XDG_RUNTIME_DIR':str(self.runtime),'SIM_ROOT':str(self.root),'PATH':str(self.root/'bundle/usr/bin')+':'+str(self.bin)+':'+os.environ['PATH'],'APPDIR':str(self.root/'bundle'),'LD_LIBRARY_PATH':str(self.root/'bundle/usr/lib'),'PYTHONHOME':str(self.root/'bundle/usr'),'PYTHONPATH':str(self.root/'bundle/usr/share/pyshared')}
+  self.env['DBUS_SYSTEM_BUS_ADDRESS']='unix:path='+str(self.root/'absent')
   self.process=None;self.start()
  def start(self):
   self.process=subprocess.Popen([str(BINARY),'--daemon'],env=self.env,stderr=subprocess.PIPE)

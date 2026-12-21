@@ -108,9 +108,8 @@ fn snapshot(s: &Shared) -> Snapshot {
     s.lock().unwrap().clone()
 }
 fn refresh(s: &Shared, iface: &str) -> Result<(), String> {
-    let old = snapshot(s).networks;
-    let nets = network::scan(iface, &old)?;
-    let current = network::current(iface)?;
+    let old = s.lock().unwrap().networks.clone();
+    let (nets, current) = network::scan(iface, &old)?;
     let mut v = s.lock().unwrap();
     v.networks = nets;
     v.current = current;
@@ -331,9 +330,10 @@ pub fn serve() -> Result<(), String> {
             }
             baseline = Some((iface.clone(), rx_bytes, tx_bytes, Instant::now()));
         }
+        let mut scanned = false;
         if last_scan.elapsed() >= Duration::from_secs(30) {
             match refresh(&shared, &iface) {
-                Ok(()) => {}
+                Ok(()) => scanned = true,
                 Err(e) => note(&shared, "error", &e),
             }
             last_scan = Instant::now();
@@ -353,12 +353,23 @@ pub fn serve() -> Result<(), String> {
             } else if let Some(id) = command.strip_prefix("connect ") {
                 switch(&shared, &iface, id);
             }
+            scanned = false;
             last_switch = Instant::now();
             last_scan = Instant::now() - Duration::from_secs(60);
             last_measure = Instant::now();
         }
         if last_probe.elapsed() >= Duration::from_secs(5) {
-            let actual = network::current(&iface).unwrap_or_default();
+            let actual = if scanned {
+                shared.lock().unwrap().current.clone()
+            } else if let Ok(current) = network::current(&iface) {
+                current
+            } else {
+                // Failure to query NetworkManager is not evidence of a failed link.
+                cached_iface = None;
+                note(&shared, "unavailable", "Waiting for NetworkManager");
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            };
             {
                 let mut v = shared.lock().unwrap();
                 v.current = actual.clone();

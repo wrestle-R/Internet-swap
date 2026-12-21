@@ -72,7 +72,7 @@ pub fn current(iface: &str) -> Result<String, String> {
     let s = nm(&["-g", "GENERAL.CON-UUID", "device", "show", iface])?;
     Ok(if s == "--" { String::new() } else { s })
 }
-pub fn scan(iface: &str, old: &[Network]) -> Result<Vec<Network>, String> {
+pub fn scan(iface: &str, old: &[Network]) -> Result<(Vec<Network>, String), String> {
     // Only profiles with saved credentials are eligible; never request or export passwords.
     let profiles = nm(&["-t", "-f", "UUID,TYPE", "connection", "show"])?;
     let visible = nm(&[
@@ -159,7 +159,7 @@ pub fn scan(iface: &str, old: &[Network]) -> Result<Vec<Network>, String> {
             .then(b.signal.cmp(&a.signal))
             .then(a.uuid.cmp(&b.uuid))
     });
-    Ok(list)
+    Ok((list, active))
 }
 pub fn activate(uuid: &str, iface: &str) -> Result<(), String> {
     nm(&[

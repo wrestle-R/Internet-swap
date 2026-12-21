@@ -293,8 +293,22 @@ pub fn serve() -> Result<(), String> {
     let mut streak = String::new();
     let mut wins = 0;
     let mut cooldown: std::collections::HashMap<String, u64> = Default::default();
+    let changes = crate::changes::Changes::listen();
+    let mut cached_iface = None;
     loop {
-        let iface = match network::interface() {
+        if changes.take() {
+            cached_iface = None;
+            last_scan = Instant::now() - Duration::from_secs(60);
+            last_probe = last_scan;
+        }
+        if last_scan.elapsed() >= Duration::from_secs(30) {
+            cached_iface = None;
+        }
+        let iface = match cached_iface
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(network::interface)
+        {
             Ok(i) => i,
             Err(e) => {
                 note(&shared, "unavailable", &e);
@@ -302,6 +316,7 @@ pub fn serve() -> Result<(), String> {
                 continue;
             }
         };
+        cached_iface = Some(iface.clone());
         shared.lock().unwrap().interface = iface.clone();
         if let Some((rx_bytes, tx_bytes)) = network::counters(&iface) {
             let mut v = shared.lock().unwrap();

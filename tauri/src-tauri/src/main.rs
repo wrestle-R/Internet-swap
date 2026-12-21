@@ -1,3 +1,4 @@
+mod changes;
 mod daemon;
 mod model;
 mod network;

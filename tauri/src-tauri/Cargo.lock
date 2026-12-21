@@ -1478,6 +1478,7 @@ dependencies = [
 name = "internet-swap"
 version = "0.1.2"
 dependencies = [
+ "dbus",
  "fs2",
  "serde",
  "serde_json",

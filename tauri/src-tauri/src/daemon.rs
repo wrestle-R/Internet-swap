@@ -288,6 +288,8 @@ pub fn serve() -> Result<(), String> {
     let mut last_measure = last_scan - Duration::from_secs(120);
     let mut last_switch = last_scan - Duration::from_secs(120);
     let mut failures = 0;
+    let mut stable = 0u32;
+    let mut last_network = String::new();
     let mut baseline: Option<(String, u64, u64, Instant)> = None;
     let mut streak = String::new();
     let mut wins = 0;
@@ -299,6 +301,7 @@ pub fn serve() -> Result<(), String> {
             cached_iface = None;
             last_scan = Instant::now() - Duration::from_secs(60);
             last_probe = last_scan;
+            stable = 0;
         }
         if last_scan.elapsed() >= Duration::from_secs(30) {
             cached_iface = None;
@@ -339,6 +342,7 @@ pub fn serve() -> Result<(), String> {
             last_scan = Instant::now();
         }
         if !enabled(&shared) {
+            stable = 0;
             failures = 0;
             streak.clear();
             wins = 0;
@@ -358,7 +362,7 @@ pub fn serve() -> Result<(), String> {
             last_scan = Instant::now() - Duration::from_secs(60);
             last_measure = Instant::now();
         }
-        if last_probe.elapsed() >= Duration::from_secs(5) {
+        if last_probe.elapsed() >= probe_delay(failures, wins, stable) {
             let actual = if scanned {
                 shared.lock().unwrap().current.clone()
             } else if let Ok(current) = network::current(&iface) {
@@ -377,12 +381,20 @@ pub fn serve() -> Result<(), String> {
                     n.active = n.uuid == actual;
                 }
             }
+            if actual != last_network {
+                failures = 0;
+                stable = 0;
+                wins = 0;
+                streak.clear();
+                last_network = actual.clone();
+            }
             let latency = if actual.is_empty() {
                 None
             } else {
                 network::health(&iface)
             };
             if let Some(latency) = latency {
+                stable = stable.saturating_add(1);
                 failures = 0;
                 let mut v = shared.lock().unwrap();
                 if let Some(m) = v
@@ -395,6 +407,7 @@ pub fn serve() -> Result<(), String> {
                     m.healthy = true;
                 }
             } else {
+                stable = 0;
                 failures += 1;
             }
             if failures >= 2 {
@@ -491,5 +504,27 @@ impl<T: std::io::Read> LimitedLine for BufReader<T> {
     fn take_limit_line(&mut self, out: &mut String) -> std::io::Result<usize> {
         use std::io::Read;
         self.take(1024).read_line(out)
+    }
+}
+
+fn probe_delay(failures: u32, wins: u32, stable: u32) -> Duration {
+    Duration::from_secs(if failures > 0 || wins > 0 {
+        5
+    } else if stable >= 3 {
+        15
+    } else {
+        5
+    })
+}
+
+#[cfg(test)]
+mod scheduling {
+    use super::*;
+    #[test]
+    fn steady_links_back_off_but_failures_and_challengers_remain_responsive() {
+        assert_eq!(probe_delay(0, 0, 2).as_secs(), 5);
+        assert_eq!(probe_delay(0, 0, 3).as_secs(), 15);
+        assert_eq!(probe_delay(1, 0, 3).as_secs(), 5);
+        assert_eq!(probe_delay(0, 1, 3).as_secs(), 5);
     }
 }

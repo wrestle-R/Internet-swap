@@ -36,3 +36,14 @@ Linux x86_64, NetworkManager, curl and coreutils. First release is a preview; se
 `tauri/` holds the desktop app and Rust service. `next/` holds the website. `release/` keeps release notes. Version tags build Linux AppImage and Debian packages through GitHub Actions.
 
 [MIT](LICENSE). Passwords stay with NetworkManager; local connection names and measurements stay on your device. Internet checks contact Google/Cloudflare, and speed tests contact Cloudflare. No analytics or account signup.
+
+### Optional lightweight service
+
+For a local install, build the background service without the window libraries. Use a desktop package and service from the same revision.
+
+```sh
+cargo build --release --locked --no-default-features --manifest-path tauri/src-tauri/Cargo.toml
+scripts/install-local.sh ./InternetSwap.AppImage tauri/src-tauri/target/release/internet-swap
+```
+
+The desktop launcher still opens the AppImage. The service uses the second executable for background work. The installer leaves a running service alone, so the new binary takes effect at the next login or service restart. Passing only the AppImage selects the bundled service again. The active connection lookup uses NetworkManager’s system bus with an nmcli fallback.

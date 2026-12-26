@@ -32,6 +32,33 @@ class Profile(dbus.service.Object):
         return {'connection':{'uuid':uuid,'id':'Bus '+ssid},
                 '802-11-wireless':{'ssid':dbus.ByteArray(ssid.encode())}}
 
+root = '/org/freedesktop/NetworkManager'
+device = root + '/Devices/3'
+active = root + '/ActiveConnection/4'
+
+class DeviceLookup(dbus.service.Object):
+    @dbus.service.method(nm, in_signature='s', out_signature='o')
+    def GetDeviceByIpIface(self, iface):
+        if iface != 'wlan-test':
+            raise dbus.exceptions.DBusException('Unknown interface')
+        return device
+
+class LinkProperties(dbus.service.Object):
+    interface = 'wlan-test'
+    connection = active
+    uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+
+    @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
+    def Get(self, group, key):
+        if self._object_path == device and group == nm+'.Device':
+            if key == 'Interface':
+                return self.interface
+            if key == 'ActiveConnection':
+                return dbus.ObjectPath(self.connection)
+        if self._object_path == active and group == nm+'.Connection.Active' and key == 'Uuid':
+            return self.uuid
+        raise dbus.exceptions.DBusException('Unknown property')
+
 manager = Manager(bus, path)
 profiles = [Profile(bus, path+'/'+k) for k in 'abcd']
 threading.Thread(target=GLib.MainLoop().run,daemon=True).start()
@@ -43,6 +70,34 @@ class BusCases(fixture.Integration):
 
     def signal(self):
         manager.DeviceRemoved('/org/freedesktop/NetworkManager/Devices/2')
+
+    def test_active_profile(self):
+        # The other fixtures deliberately leave this endpoint absent to test fallback.
+        objects = [DeviceLookup(bus, root), LinkProperties(bus, device), LinkProperties(bus, active)]
+        for obj in objects:
+            self.addCleanup(obj.remove_from_connection)
+        self.assertTrue(self.command('--disable')['ok'])
+        calls = lambda: (self.root/'calls').read_text().count('GENERAL.CON-UUID')
+        initial = calls()
+        objects[2].uuid = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+        self.signal()
+        self.wait(lambda: self.status()['current'] == objects[2].uuid, 6)
+        self.assertEqual(calls(), initial)
+        objects[1].connection = '/'
+        self.signal()
+        self.wait(lambda: self.status()['current'] == '', 6)
+        self.assertEqual(calls(), initial)
+        objects[1].connection = active
+        objects[1].interface = 'different-device'
+        self.signal()
+        self.wait(lambda: self.status()['current'].startswith('aaaa'), 6)
+        self.assertGreater(calls(), initial)
+        objects[1].interface = 'wlan-test'
+        objects[2].uuid = ''
+        prior = calls()
+        self.signal()
+        self.wait(lambda: calls() > prior, 6)
+        self.assertTrue(self.status()['current'].startswith('aaaa'))
 
     def test_network_events(self):
         self.assertTrue(all(n['name'].startswith('Bus ') for n in self.status()['networks']))
@@ -114,4 +169,4 @@ class BusCases(fixture.Integration):
         print('healthy outage to fallback seconds', round(time.monotonic()-start,2))
 
 if __name__=='__main__':
-    unittest.main(verbosity=2, defaultTest=['BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])
+    unittest.main(verbosity=2, defaultTest=['BusCases.test_active_profile','BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])

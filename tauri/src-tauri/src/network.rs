@@ -68,7 +68,42 @@ pub fn interface() -> Result<String, String> {
         .next()
         .ok_or("No Wi-Fi adapter found".into())
 }
+// Read only the current device's active profile. A vanished object or failed
+// property read must fall back to nmcli, never masquerade as a lost link.
+fn current_on_bus(iface: &str) -> Option<String> {
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+    use std::time::Duration;
+    const NM: &str = "org.freedesktop.NetworkManager";
+    const WAIT: Duration = Duration::from_millis(500);
+    let bus = dbus::blocking::Connection::new_system().ok()?;
+    let (device,): (dbus::Path<'static>,) = bus
+        .with_proxy(NM, "/org/freedesktop/NetworkManager", WAIT)
+        .method_call(NM, "GetDeviceByIpIface", (iface,))
+        .ok()?;
+    let device = bus.with_proxy(NM, device, WAIT);
+    let name: String = device
+        .get("org.freedesktop.NetworkManager.Device", "Interface")
+        .ok()?;
+    if name != iface {
+        return None;
+    }
+    let active: dbus::Path<'static> = device
+        .get("org.freedesktop.NetworkManager.Device", "ActiveConnection")
+        .ok()?;
+    if &*active == "/" {
+        return Some(String::new());
+    }
+    let uuid: String = bus
+        .with_proxy(NM, active, WAIT)
+        .get("org.freedesktop.NetworkManager.Connection.Active", "Uuid")
+        .ok()?;
+    (!uuid.is_empty()).then_some(uuid)
+}
+
 pub fn current(iface: &str) -> Result<String, String> {
+    if let Some(active) = current_on_bus(iface) {
+        return Ok(active);
+    }
     let s = nm(&["-g", "GENERAL.CON-UUID", "device", "show", iface])?;
     Ok(if s == "--" { String::new() } else { s })
 }

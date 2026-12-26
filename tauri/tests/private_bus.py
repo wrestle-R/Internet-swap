@@ -47,6 +47,12 @@ device = root + '/Devices/3'
 active = root + '/ActiveConnection/4'
 
 class DeviceLookup(dbus.service.Object):
+    devices = []
+
+    @dbus.service.method(nm, out_signature='ao')
+    def GetDevices(self):
+        return self.devices
+
     @dbus.service.method(nm, in_signature='s', out_signature='o')
     def GetDeviceByIpIface(self, iface):
         if iface != 'wlan-test':
@@ -54,13 +60,16 @@ class DeviceLookup(dbus.service.Object):
         return device
 
 class LinkProperties(dbus.service.Object):
+    kind = 2
     interface = 'wlan-test'
     connection = active
     uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
 
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
     def Get(self, group, key):
-        if self._object_path == device and group == nm+'.Device':
+        if self._object_path.startswith(root+'/Devices/') and group == nm+'.Device':
+            if key == 'DeviceType':
+                return dbus.UInt32(self.kind)
             if key == 'Interface':
                 return self.interface
             if key == 'ActiveConnection':
@@ -80,6 +89,36 @@ class BusCases(fixture.Integration):
 
     def signal(self):
         manager.DeviceRemoved('/org/freedesktop/NetworkManager/Devices/2')
+
+    def test_adapter_selection(self):
+        self.assertTrue(self.command('--disable')['ok'])
+        manager_api = DeviceLookup(bus, root)
+        radio = LinkProperties(bus, device)
+        other = LinkProperties(bus, root+'/Devices/8')
+        for obj in (manager_api, radio, other):
+            self.addCleanup(obj.remove_from_connection)
+        radio.interface = 'wlan-next'
+        other.kind = 1
+        manager_api.devices = [device, other._object_path]
+        calls = lambda: (self.root/'calls').read_text().count('DEVICE,TYPE')
+        initial = calls()
+        self.signal()
+        self.wait(lambda: self.status()['interface'] == 'wlan-next', 6)
+        self.assertEqual(calls(), initial)
+        # Multiple radios require nmcli's state-dependent order.
+        other.kind = 2
+        self.signal()
+        self.wait(lambda: self.status()['interface'] == 'wlan-test', 6)
+        self.assertGreater(calls(), initial)
+        initial = calls()
+        manager_api.devices = [device, root+'/Devices/999']
+        self.signal()
+        self.wait(lambda: calls() > initial, 6)
+        self.assertEqual(self.status()['interface'], 'wlan-test')
+        manager_api.devices = []
+        (self.root/'iface').write_text('')
+        self.signal()
+        self.wait(lambda: not self.status()['interface'], 6)
 
     def test_saved_profiles(self):
         self.assertTrue(self.command('--disable')['ok'])
@@ -203,4 +242,4 @@ class BusCases(fixture.Integration):
         print('healthy outage to fallback seconds', round(time.monotonic()-start,2))
 
 if __name__=='__main__':
-    unittest.main(verbosity=2, defaultTest=['BusCases.test_saved_profiles','BusCases.test_active_profile','BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])
+    unittest.main(verbosity=2, defaultTest=['BusCases.test_adapter_selection','BusCases.test_saved_profiles','BusCases.test_active_profile','BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])

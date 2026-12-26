@@ -54,7 +54,41 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
 pub fn nm(args: &[&str]) -> Result<String, String> {
     run("nmcli", args)
 }
+// nmcli orders devices by state. Only bypass it when there is a single
+// Wi-Fi adapter, so the preferred device on multi-radio systems stays the same.
+fn single_wifi_device() -> Option<String> {
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+    const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+    const WIFI: u32 = 2;
+    let bus = dbus::blocking::Connection::new_system().ok()?;
+    let deadline = std::time::Instant::now() + WAIT;
+    let (devices,): (Vec<dbus::Path<'static>>,) = bus
+        .with_proxy(NM, "/org/freedesktop/NetworkManager", WAIT)
+        .method_call(NM, "GetDevices", ())
+        .ok()?;
+    let mut wifi = None;
+    for path in devices {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        let device = bus.with_proxy(NM, path, remaining);
+        let kind: u32 = device.get(DEVICE, "DeviceType").ok()?;
+        if kind == WIFI {
+            if wifi.is_some() {
+                return None;
+            }
+            let name: String = device.get(DEVICE, "Interface").ok()?;
+            if name.is_empty() {
+                return None;
+            }
+            wifi = Some(name);
+        }
+    }
+    wifi
+}
+
 pub fn interface() -> Result<String, String> {
+    if let Some(name) = single_wifi_device() {
+        return Ok(name);
+    }
     nm(&["-t", "-f", "DEVICE,TYPE", "device", "status"])?
         .lines()
         .filter_map(|l| {

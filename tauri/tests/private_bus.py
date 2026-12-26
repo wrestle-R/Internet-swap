@@ -15,6 +15,14 @@ name = dbus.service.BusName(nm, bus)
 path = '/org/freedesktop/NetworkManager/Settings'
 
 class Manager(dbus.service.Object):
+    inventory = None
+
+    @dbus.service.method(nm+'.Settings', out_signature='ao')
+    def ListConnections(self):
+        if self.inventory is None:
+            raise dbus.exceptions.DBusException('List unavailable')
+        return [path+'/'+key for key in self.inventory]
+
     @dbus.service.method(nm+'.Settings', in_signature='s', out_signature='o')
     def GetConnectionByUuid(self, uuid):
         return path+'/'+uuid[0]
@@ -27,9 +35,11 @@ class Profile(dbus.service.Object):
     @dbus.service.method(nm+'.Settings.Connection', out_signature='a{sa{sv}}')
     def GetSettings(self):
         key = self._object_path[-1]
+        if key == 'e':
+            return {'connection': {'type': '802-3-ethernet'}}
         uuid = '-'.join(key*n for n in (8,4,4,4,12))
         ssid = 'Open' if key == 'd' else 'Network '+key.upper()
-        return {'connection':{'uuid':uuid,'id':'Bus '+ssid},
+        return {'connection':{'uuid':uuid,'id':'Bus '+ssid,'type':'802-11-wireless'},
                 '802-11-wireless':{'ssid':dbus.ByteArray(ssid.encode())}}
 
 root = '/org/freedesktop/NetworkManager'
@@ -60,7 +70,7 @@ class LinkProperties(dbus.service.Object):
         raise dbus.exceptions.DBusException('Unknown property')
 
 manager = Manager(bus, path)
-profiles = [Profile(bus, path+'/'+k) for k in 'abcd']
+profiles = [Profile(bus, path+'/'+k) for k in 'abcde']
 threading.Thread(target=GLib.MainLoop().run,daemon=True).start()
 
 class BusCases(fixture.Integration):
@@ -70,6 +80,30 @@ class BusCases(fixture.Integration):
 
     def signal(self):
         manager.DeviceRemoved('/org/freedesktop/NetworkManager/Devices/2')
+
+    def test_saved_profiles(self):
+        self.assertTrue(self.command('--disable')['ok'])
+        self.wait(lambda: self.status()['phase'] == 'paused')
+        self.addCleanup(setattr, manager, 'inventory', None)
+        calls = lambda: (self.root/'calls').read_text().count('UUID,TYPE')
+        initial = calls()
+        self.assertGreater(initial, 0)
+        manager.inventory = 'bde'  # secured Wi-Fi, open Wi-Fi and Ethernet
+        self.signal()
+        self.wait(lambda: [n['name'] for n in self.status()['networks']] == ['Bus Network B'], 6)
+        self.assertEqual(calls(), initial)
+        # The last object vanished. Discard the partial result, then enumerate again.
+        manager.inventory = 'bz'
+        self.signal()
+        self.wait(lambda: len(self.status()['networks']) == 3, 6)
+        self.assertGreater(calls(), initial)
+        (self.root/'broken').touch()
+        self.signal()
+        self.wait(lambda: not self.status()['networks'], 6)
+        manager.inventory = 'abcde'
+        self.signal()
+        self.wait(lambda: len(self.status()['networks']) == 3, 6)
+        self.assertNotIn("'up'", (self.root/'calls').read_text())
 
     def test_active_profile(self):
         # The other fixtures deliberately leave this endpoint absent to test fallback.
@@ -169,4 +203,4 @@ class BusCases(fixture.Integration):
         print('healthy outage to fallback seconds', round(time.monotonic()-start,2))
 
 if __name__=='__main__':
-    unittest.main(verbosity=2, defaultTest=['BusCases.test_active_profile','BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])
+    unittest.main(verbosity=2, defaultTest=['BusCases.test_saved_profiles','BusCases.test_active_profile','BusCases.test_history_survives_inventory_loss','BusCases.test_network_events','BusCases.test_healthy_outage'])

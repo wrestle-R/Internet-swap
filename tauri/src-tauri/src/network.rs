@@ -148,34 +148,54 @@ const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
 const NM: &str = "org.freedesktop.NetworkManager";
 const WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-type Settings = HashMap<String, dbus::arg::PropMap>;
+// GetSettings also includes IP, proxy and other unrelated sections. Decode
+// just the fields we use while the reply is borrowed, without caching profiles.
+#[derive(Default)]
+struct Settings {
+    kind: Option<String>,
+    uuid: Option<String>,
+    name: Option<String>,
+    ssid: Option<String>,
+}
+
+impl dbus::arg::ReadAll for Settings {
+    fn read(reply: &mut dbus::arg::Iter) -> Result<Self, dbus::arg::TypeMismatchError> {
+        use dbus::arg::{Dict, Iter, Variant};
+        type Properties<'a> = Dict<'a, &'a str, Variant<Iter<'a>>, Iter<'a>>;
+        let sections: Dict<&str, Properties, Iter> = reply.read()?;
+        let mut data = Self::default();
+        for (section, fields) in sections {
+            if !matches!(section, "connection" | "802-11-wireless") {
+                continue;
+            }
+            for (key, Variant(mut value)) in fields {
+                match (section, key) {
+                    ("connection", "type") => data.kind = value.get(),
+                    ("connection", "uuid") => data.uuid = value.get(),
+                    ("connection", "id") => data.name = value.get(),
+                    ("802-11-wireless", "ssid") => {
+                        data.ssid = value
+                            .get::<&[u8]>()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .map(str::to_owned);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(data)
+    }
+}
 
 // Only read public profile settings. Never request secrets.
 fn settings(bus: &dbus::blocking::Connection, path: dbus::Path<'static>) -> Option<Settings> {
-    let (settings,) = bus
-        .with_proxy(NM, path, WAIT)
+    bus.with_proxy(NM, path, WAIT)
         .method_call(
             "org.freedesktop.NetworkManager.Settings.Connection",
             "GetSettings",
             (),
         )
-        .ok()?;
-    Some(settings)
-}
-
-fn names(settings: &Settings) -> Option<(String, String)> {
-    let name = settings
-        .get("connection")?
-        .get("id")?
-        .0
-        .as_str()?
-        .to_owned();
-    let raw = &settings.get("802-11-wireless")?.get("ssid")?.0;
-    let bytes: Option<Vec<u8>> = raw
-        .as_iter()?
-        .map(|v| u8::try_from(v.as_u64()?).ok())
-        .collect();
-    Some((name, String::from_utf8(bytes?).ok()?))
+        .ok()
 }
 
 fn profiles_on_bus(bus: &dbus::blocking::Connection) -> Option<Vec<Profile>> {
@@ -186,16 +206,13 @@ fn profiles_on_bus(bus: &dbus::blocking::Connection) -> Option<Vec<Profile>> {
     let mut profiles = Vec::new();
     for path in paths {
         let data = settings(bus, path)?;
-        let connection = data.get("connection")?;
-        if connection.get("type")?.0.as_str()? != "802-11-wireless" {
+        if data.kind? != "802-11-wireless" {
             continue;
         }
-        let uuid = connection.get("uuid")?.0.as_str()?;
-        let (name, ssid) = names(&data)?;
         profiles.push(Profile {
-            uuid: uuid.to_owned(),
-            name,
-            ssid,
+            uuid: data.uuid?,
+            name: data.name?,
+            ssid: data.ssid?,
         });
     }
     Some(profiles)
@@ -207,10 +224,10 @@ fn profile_by_uuid(bus: &dbus::blocking::Connection, uuid: &str) -> Option<(Stri
         .method_call(SETTINGS, "GetConnectionByUuid", (uuid,))
         .ok()?;
     let data = settings(bus, path)?;
-    if data.get("connection")?.get("uuid")?.0.as_str()? != uuid {
+    if data.uuid? != uuid {
         return None;
     }
-    names(&data)
+    Some((data.name?, data.ssid?))
 }
 
 fn saved_profiles() -> Result<Vec<Profile>, String> {
@@ -473,4 +490,58 @@ pub fn counters(iface: &str) -> Option<(u64, u64)> {
             .ok()
     };
     Some((read("rx_bytes")?, read("tx_bytes")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dbus::arg::{PropMap, RefArg, Variant};
+
+    fn property<T: RefArg + 'static>(value: T) -> Variant<Box<dyn RefArg>> {
+        Variant(Box::new(value))
+    }
+
+    fn decode(wireless: PropMap) -> Settings {
+        let connection = PropMap::from([
+            ("type".into(), property("802-11-wireless".to_owned())),
+            ("uuid".into(), property("profile-id".to_owned())),
+            ("id".into(), property("Saved: café".to_owned())),
+            ("timestamp".into(), property(10_u64)),
+        ]);
+        let ipv4 = PropMap::from([
+            ("id".into(), property("unrelated".to_owned())),
+            ("dns".into(), property(vec![123_u32])),
+        ]);
+        let reply = dbus::Message::new_signal("/", "test.Network", "Settings")
+            .unwrap()
+            .append1(HashMap::from([
+                ("connection", connection),
+                ("802-11-wireless", wireless),
+                ("ipv4", ipv4),
+            ]));
+        reply.read_all().unwrap()
+    }
+
+    #[test]
+    fn reads_the_profile_name_and_raw_wifi_name_separately() {
+        let ssid = "Café: 5 GHz";
+        let data = decode(PropMap::from([(
+            "ssid".into(),
+            property(ssid.as_bytes().to_vec()),
+        )]));
+        assert_eq!(data.kind.as_deref(), Some("802-11-wireless"));
+        assert_eq!(data.uuid.as_deref(), Some("profile-id"));
+        assert_eq!(data.name.as_deref(), Some("Saved: café"));
+        assert_eq!(data.ssid.as_deref(), Some(ssid));
+    }
+
+    #[test]
+    fn unreadable_wifi_names_still_require_the_fallback() {
+        assert!(decode(PropMap::new()).ssid.is_none());
+        for value in [property(vec![0xff_u8]), property("wrong type".to_owned())] {
+            assert!(decode(PropMap::from([("ssid".into(), value)]))
+                .ssid
+                .is_none());
+        }
+    }
 }

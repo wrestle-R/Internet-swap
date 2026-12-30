@@ -12,10 +12,18 @@ export const metadata: Metadata = {
     "A small Linux app that watches saved Wi-Fi networks and uses recent measurements to choose a better connection. Built with Tauri and NetworkManager.",
   metadataBase: new URL("https://internet-swap.vercel.app"),
   openGraph: {
+    type: "website",
+    siteName: "Internet Swap",
     title: "Internet Swap",
     description: "A little less babysitting your Wi-Fi.",
-    type: "website",
+    images: [{
+      url: "https://internet-swap.vercel.app/share.png",
+      width: 1200,
+      height: 630,
+      alt: "Internet Swap · Automatic Wi-Fi switching for Linux",
+    }],
   },
+  twitter: { card: "summary_large_image" },
 };
 export default function RootLayout({
   children,
